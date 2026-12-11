@@ -201,7 +201,7 @@ It uses synthetic fixtures and live OpenAI, never the database, and is not part 
 - Premium-gate in the server (`requirePremium`, `enforceLimit`), never trust the client.
 - New behaviour gets tests next to its area under `tests/`; money and permission paths need failure-path tests.
   Mocked unit tests do not prove SQL atomicity: use `npm run test:mysql` for that, only against the local rehearsal DB.
-- Do not add dependencies without a reason. Do not switch branches or commit unless the task says so.
+- Do not add dependencies without a reason. Branches and commits follow `../ai/workflow.md`: work on `task/<slug>` from `main`; never commit on `main`; merge only after the owner's OK.
 - Docs may drift: when code and a doc disagree, trust the code and fix the doc in the same change.
 - Reply language to the owner: Russian; code, commits and docs in English.
 
