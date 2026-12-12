@@ -82,6 +82,7 @@ describe.skipIf(!enabled)('offline sync: change feed + idempotency (real MySQL)'
     const { debtsRouter } = await import('../../src/routes/debts.routes');
     const { depositsRouter } = await import('../../src/routes/deposits.routes');
     const { plannedExpensesRouter } = await import('../../src/routes/plannedExpenses.routes');
+    const { repaymentsRouter } = await import('../../src/routes/repayments.routes');
     const { syncRouter } = await import('../../src/routes/sync.routes');
     const { createTransaction } = await import('../../src/services/transaction.service');
     const { asyncHandler } = await import('../../src/utils/asyncHandler');
@@ -101,6 +102,7 @@ describe.skipIf(!enabled)('offline sync: change feed + idempotency (real MySQL)'
     v1.use('/debts', debtsRouter);
     v1.use('/deposits', depositsRouter);
     v1.use('/planned-expenses', plannedExpensesRouter);
+    v1.use('/repayments', repaymentsRouter);
     v1.use('/sync', syncRouter);
     // Effect commits, then the handler fails: models a crash before the response is stored.
     v1.post(
@@ -184,6 +186,202 @@ describe.skipIf(!enabled)('offline sync: change feed + idempotency (real MySQL)'
       return this.rows.get(`${collection}/${id}`);
     }
   }
+
+  describe('scheduled repayments', () => {
+    const startDay = '2027-01-31';
+    const scheduleInput = (id = randomUUID()) => ({
+      id, expectedScheduleId: null, startDay,
+      cadence: 'biweekly', amount: 1_000_000, currency: 'UZS',
+    });
+
+    it('commits one debt payment under concurrent and repeated requests and reopens it on deletion', async () => {
+      const uid = newUid();
+      const debtId = randomUUID();
+      const accountId = randomUUID();
+      const path = `/repayments/debt/${debtId}`;
+      const schedule = scheduleInput();
+      const debt = { userId: uid, direction: 'i_owe', person: 'Test debt', amount: 2_300_000,
+        paidAmount: 0, currency: 'UZS', isPaid: false, createdAt: 1 };
+      await premium(uid);
+      await insertDocument(key('debts', debtId), debt);
+      await insertDocument(key('cards', accountId), cardDoc(uid, 5_000_000));
+      expect((await call(uid, 'PUT', `${path}/schedule`, schedule)).body.target.repaymentSchedule)
+        .toMatchObject({ id: schedule.id, settled: {} });
+
+      const input = { scheduleId: schedule.id, day: '2027-02-14', amount: 1_000_000, accountId };
+      const first = { ...input, transactionId: randomUUID() };
+      const second = { ...input, transactionId: randomUUID() };
+      const results = await Promise.all([first, second].map((request) =>
+        call(uid, 'POST', `${path}/settle`, request, randomUUID())));
+      const winner = results.findIndex((result) => result.status === 200);
+      const successfulInput = [first, second][winner];
+      expect(results.map((result) => result.status).sort()).toEqual([200, 409]);
+      expect(results[1 - winner].body.error.code).toBe('REPAYMENT_ALREADY_SETTLED');
+      const replay = await call(uid, 'POST', `${path}/settle`, successfulInput);
+      expect(replay.status).toBe(200);
+      expect(replay.body.transaction.id).toBe(successfulInput.transactionId);
+      expect((await readDocument(key('debts', debtId))).data.paidAmount).toBe(1_000_000);
+      expect(await balanceOf(accountId)).toBe(4_000_000);
+      expect(await txCount(uid)).toBe(1);
+
+      const replica = new LocalReplica(uid);
+      await replica.pull();
+      expect(replica.get('transactions', successfulInput.transactionId)).toMatchObject({
+        debtId, source: 'debt_payment',
+        repayment: { targetType: 'debt', targetId: debtId, scheduleId: schedule.id, day: input.day },
+      });
+      expect(replica.get('debts', debtId)?.repaymentSchedule.settled[input.day]).toBe(successfulInput.transactionId);
+      expect((await call(uid, 'DELETE', `/transactions/${successfulInput.transactionId}`)).status).toBe(204);
+      await replica.pull();
+      expect(replica.get('transactions', successfulInput.transactionId)).toBeUndefined();
+      expect(replica.get('debts', debtId)).toMatchObject({ paidAmount: 0, isPaid: false, repaymentSchedule: { settled: {} } });
+      expect(replica.get('cards', accountId)?.balance).toBe(5_000_000);
+    });
+
+    it('rejects foreign targets and accounts, invalid dates, and stale schedule writes', async () => {
+      const uid = newUid();
+      const other = newUid();
+      const creditId = randomUUID();
+      const otherAccountId = randomUUID();
+      const path = `/repayments/credit/${creditId}`;
+      const schedule = { ...scheduleInput(), cadence: 'once', amount: 100 };
+      await premium(uid);
+      await premium(other);
+      await insertDocument(key('cards', creditId), cardDoc(uid, 100, { cardType: 'credit' }));
+      await insertDocument(key('cards', otherAccountId), cardDoc(other));
+      expect((await call(other, 'PUT', `${path}/schedule`, schedule)).status).toBe(403);
+      expect((await call(uid, 'PUT', `${path}/schedule`, { ...schedule, startDay: '2027-02-31' })).status).toBe(400);
+      expect((await call(uid, 'PUT', `${path}/schedule`, schedule)).status).toBe(200);
+      const input = { scheduleId: schedule.id, day: startDay, amount: 100, accountId: otherAccountId };
+      expect((await call(uid, 'POST', `${path}/settle`, input)).status).toBe(403);
+      const staleDelete = await call(uid, 'DELETE', `${path}/schedule?scheduleId=${randomUUID()}`);
+      expect(staleDelete.body.error.code).toBe('REPAYMENT_SCHEDULE_CHANGED');
+      const deleted = await call(uid, 'DELETE', `${path}/schedule?scheduleId=${schedule.id}`, undefined, randomUUID());
+      expect(deleted.status).toBe(200);
+      expect(deleted.body.target.repaymentSchedule).toBeUndefined();
+    });
+
+    it('records the confirmed source debit for an FX credit payment and protects linked transfers', async () => {
+      const uid = newUid();
+      const creditId = randomUUID();
+      const accountId = randomUUID();
+      const path = `/repayments/credit/${creditId}`;
+      const schedule = { ...scheduleInput(), cadence: 'monthly', currency: 'USD', amount: 50 };
+      await premium(uid);
+      await insertDocument(key('cards', creditId), cardDoc(uid, 50, { cardType: 'credit', currency: 'USD' }));
+      await insertDocument(key('cards', accountId), cardDoc(uid, 1_000_000));
+      expect((await call(uid, 'PUT', `${path}/schedule`, schedule)).status).toBe(200);
+      const input = { scheduleId: schedule.id, day: '2027-02-28', amount: 50, accountId };
+      expect((await call(uid, 'POST', `${path}/settle`, input)).body.error.code).toBe('REPAYMENT_ACCOUNT_MISMATCH');
+      expect((await call(uid, 'POST', `${path}/settle`, { ...input, sourceAmount: 1_100_000 })).body.error.code)
+        .toBe('REPAYMENT_INSUFFICIENT_FUNDS');
+      expect((await call(uid, 'POST', `${path}/settle`, { ...input, amount: 51, sourceAmount: 700_000 })).body.error.code)
+        .toBe('REPAYMENT_AMOUNT_EXCEEDS_REMAINING');
+      const paid = await call(uid, 'POST', `${path}/settle`, { ...input, sourceAmount: 700_000 });
+      expect(paid.status).toBe(200);
+      expect(paid.body.target).toMatchObject({ balance: 0, repaymentSchedule: { completed: true } });
+      const transaction = paid.body.transaction;
+      expect(transaction).toMatchObject({ source: 'transfer', amount: 700_000, currency: 'UZS', toAmount: 50, toCurrency: 'USD' });
+      expect(await balanceOf(accountId)).toBe(300_000);
+      const edit = { fromCardId: accountId, toCardId: creditId, amount: 700_000, toAmount: 50, date: Date.now(), comment: 'Paid' };
+      const changedAmount = await call(uid, 'PATCH', `/transactions/${transaction.id}/transfer`, { ...edit, toAmount: 49 });
+      expect(changedAmount.body.error.code).toBe('REPAYMENT_LINKED_EDIT');
+      const edited = await call(uid, 'PATCH', `/transactions/${transaction.id}/transfer`, edit);
+      expect(edited.body).toMatchObject({ comment: 'Paid', repayment: transaction.repayment });
+      await patchDocument(key('cards', creditId), { balance: 10 });
+      expect((await call(uid, 'POST', `${path}/settle`, { ...input, amount: 10, day: '2027-03-31', sourceAmount: 140_000 })).body.error.code)
+        .toBe('REPAYMENT_SCHEDULE_CHANGED');
+      expect((await call(uid, 'DELETE', `/transactions/${transaction.id}`)).status).toBe(204);
+      const card = (await readDocument(key('cards', creditId))).data;
+      expect(card.balance).toBe(60);
+      expect(card.repaymentSchedule).not.toHaveProperty('completed');
+      expect(card.repaymentSchedule.settled).toEqual({});
+      expect(await balanceOf(accountId)).toBe(1_000_000);
+    });
+
+    it('links a compatible existing operation exactly once without moving either balance', async () => {
+      const uid = newUid();
+      const debtId = randomUUID();
+      const accountId = randomUUID();
+      const path = `/repayments/debt/${debtId}`;
+      const schedule = { ...scheduleInput(), amount: 100 };
+      const planId = randomUUID();
+      await premium(uid);
+      await insertDocument(key('debts', debtId), { userId: uid, direction: 'i_owe', person: 'Test debt',
+        amount: 100, paidAmount: 0, currency: 'UZS', isPaid: false, createdAt: 1 });
+      await insertDocument(key('cards', accountId), cardDoc(uid));
+      expect((await call(uid, 'PUT', `${path}/schedule`, schedule)).status).toBe(200);
+      await insertDocument(key('planned_expenses', planId), { userId: uid, kind: 'expense' });
+      const transactionId = randomUUID();
+      const legacyId = randomUUID();
+      expect((await call(uid, 'POST', `/debts/${debtId}/pay`, { amount: 100, accountId, transactionId })).status).toBe(200);
+      await insertDocument(key('transactions', legacyId), { userId: uid, amount: 100, currency: 'UZS',
+        source: 'debt_payment', type: 'expense', cardId: accountId, date: Date.now() });
+      const link = { scheduleId: schedule.id, day: startDay, transactionId };
+      expect((await call(uid, 'POST', `${path}/link`, { ...link, transactionId: legacyId })).body.error.code)
+        .toBe('REPAYMENT_TRANSACTION_MISMATCH');
+      const ordinaryLink = { day: startDay, transactionId };
+      expect((await call(uid, 'POST', `/planned-expenses/${planId}/link`, ordinaryLink)).status).toBe(200);
+      expect((await call(uid, 'POST', `${path}/link`, link)).body.error.code).toBe('REPAYMENT_ALREADY_LINKED');
+      expect((await call(uid, 'POST', `/planned-expenses/${planId}/unlink`, ordinaryLink)).status).toBe(200);
+      expect((await call(uid, 'POST', `${path}/link`, link)).body.target.repaymentSchedule)
+        .toMatchObject({ completed: true, settled: { [startDay]: transactionId } });
+      expect((await call(uid, 'POST', `${path}/link`, link)).status).toBe(200);
+      expect((await call(uid, 'POST', `/planned-expenses/${planId}/link`, ordinaryLink)).body.error.code)
+        .toBe('TRANSACTION_LINKED');
+      expect((await call(uid, 'POST', `${path}/link`, { ...link, day: '2027-02-14' })).body.error.code)
+        .toBe('REPAYMENT_ALREADY_LINKED');
+      expect(await balanceOf(accountId)).toBe(900);
+      expect((await readDocument(key('debts', debtId))).data.paidAmount).toBe(100);
+    });
+
+    it('preserves different debit and credit amounts when editing a linked same-currency transfer', async () => {
+      const uid = newUid();
+      const creditId = randomUUID();
+      const accountId = randomUUID();
+      const path = `/repayments/credit/${creditId}`;
+      const schedule = { ...scheduleInput(), cadence: 'once', amount: 100 };
+      await premium(uid);
+      await insertDocument(key('cards', creditId), cardDoc(uid, 100, { cardType: 'credit' }));
+      await insertDocument(key('cards', accountId), cardDoc(uid));
+      expect((await call(uid, 'PUT', `${path}/schedule`, schedule)).status).toBe(200);
+      const edit = { fromCardId: accountId, toCardId: creditId, amount: 110, toAmount: 100 };
+      const transfer = await call(uid, 'POST', '/transactions/transfer', edit);
+      expect(transfer.status).toBe(201);
+      expect((await call(uid, 'POST', `${path}/link`, { scheduleId: schedule.id, day: startDay, transactionId: transfer.body.id })).status).toBe(200);
+      const edited = await call(uid, 'PATCH', `/transactions/${transfer.body.id}/transfer`, { ...edit, date: Date.now(), comment: 'Repayment' });
+      expect(edited.status).toBe(200);
+      expect(edited.body).toMatchObject({ amount: 110, toAmount: 100, comment: 'Repayment', repayment: { targetId: creditId } });
+      expect(await balanceOf(accountId)).toBe(890);
+      expect(await balanceOf(creditId)).toBe(0);
+    });
+
+    it('checks existing plan links with more concurrent requests than the default pool size', async () => {
+      const uid = newUid();
+      const debtId = randomUUID();
+      const path = `/repayments/debt/${debtId}`;
+      const schedule = { ...scheduleInput(), cadence: 'weekly', amount: 100 };
+      await premium(uid);
+      await insertDocument(key('debts', debtId), { userId: uid, direction: 'i_owe', person: 'Test debt',
+        amount: 1_000, paidAmount: 800, currency: 'UZS', isPaid: false, createdAt: 1 });
+      expect((await call(uid, 'PUT', `${path}/schedule`, schedule)).status).toBe(200);
+      const operations = Array.from({ length: 8 }, (_, index) => ({
+        scheduleId: schedule.id,
+        day: new Date(Date.parse(startDay) + index * 7 * 86_400_000).toISOString().slice(0, 10),
+        transactionId: randomUUID(),
+      }));
+      for (const { transactionId } of operations) {
+        await insertDocument(key('transactions', transactionId), {
+          userId: uid, amount: 100, currency: 'UZS', source: 'debt_payment', type: 'expense', debtId,
+        });
+      }
+      const links = await Promise.all(operations.map((operation) => call(uid, 'POST', `${path}/link`, operation)));
+      expect(links.map((link) => link.status)).toEqual(Array(operations.length).fill(200));
+      expect((await readDocument(key('debts', debtId))).data.repaymentSchedule.settled).toEqual(
+        Object.fromEntries(operations.map(({ day, transactionId }) => [day, transactionId])),
+      );
+    });
+  });
 
   describe('change feed', () => {
     it('streams creates, balance bumps and deletes (tombstones) for every write path', async () => {
@@ -675,19 +873,20 @@ describe.skipIf(!enabled)('offline sync: change feed + idempotency (real MySQL)'
       const a = `${uid}-a`;
       await insertDocument(key('cards', a), cardDoc(uid, 1000));
       const planId = `${uid}-plan`;
-      await insertDocument(key('plannedExpenses', planId), {
+      await insertDocument(key('planned_expenses', planId), {
         userId: uid, name: 'Rent', amount: 100, currency: 'UZS', categoryId: 'cat1', icon: 'x',
         recurrence: 'monthly', accountId: a, createdAt: 1,
       });
       const txId = randomUUID();
-      const body = { day: '2026-11-14', accountId: a, transactionId: txId };
+      const day = new Date().toISOString().slice(0, 10);
+      const body = { day, accountId: a, transactionId: txId };
       const key1 = randomUUID();
       const first = await call(uid, 'POST', `/planned-expenses/${planId}/settle`, body, key1);
       expect(first.status).toBe(200);
       const keyed = await call(uid, 'POST', `/planned-expenses/${planId}/settle`, body, key1);
       expect(keyed.replayed).toBe(true);
       expect(keyed.body).toEqual(first.body);
-      expect(first.body).toEqual({ id: planId, paid: { '2026-11-14': txId }, transaction: { id: txId } });
+      expect(first.body).toEqual({ id: planId, paid: { [day]: txId }, linkedDays: [], transaction: { id: txId } });
       expect(await balanceOf(a)).toBe(900);
       const stored = await rawTx(txId);
       expect(stored).toMatchObject({ type: 'expense', amount: 100, categoryId: 'cat1', comment: 'Rent', cardId: a });
@@ -698,40 +897,40 @@ describe.skipIf(!enabled)('offline sync: change feed + idempotency (real MySQL)'
       expect(replay.body).toEqual(first.body);
       expect(await balanceOf(a)).toBe(900);
       // Same day with a new transaction id: ALREADY_SETTLED.
-      const again = await call(uid, 'POST', `/planned-expenses/${planId}/settle`, { day: '2026-11-14', transactionId: randomUUID() });
+      const again = await call(uid, 'POST', `/planned-expenses/${planId}/settle`, { day, transactionId: randomUUID() });
       expect(again.status).toBe(409);
       expect(again.body.error.code).toBe('ALREADY_SETTLED');
       expect(await balanceOf(a)).toBe(900);
       // Missing category, wrong day format, unknown plan.
       const noCat = `${uid}-nocat`;
-      await insertDocument(key('plannedExpenses', noCat), { userId: uid, name: 'X', amount: 1, currency: 'UZS', icon: 'x', recurrence: 'once', createdAt: 1 });
-      expect((await call(uid, 'POST', `/planned-expenses/${noCat}/settle`, { day: '2026-11-14' })).status).toBe(400);
+      await insertDocument(key('planned_expenses', noCat), { userId: uid, name: 'X', amount: 1, currency: 'UZS', icon: 'x', recurrence: 'once', createdAt: 1 });
+      expect((await call(uid, 'POST', `/planned-expenses/${noCat}/settle`, { day })).status).toBe(400);
       expect((await call(uid, 'POST', `/planned-expenses/${planId}/settle`, { day: '14-11-2026' })).status).toBe(400);
-      expect((await call(uid, 'POST', `/planned-expenses/${uid}-missing/settle`, { day: '2026-11-14' })).status).toBe(404);
+      expect((await call(uid, 'POST', `/planned-expenses/${uid}-missing/settle`, { day })).status).toBe(404);
       // Income plan with overrides credits the account; foreign-currency account is refused.
       const inc = `${uid}-inc`;
-      await insertDocument(key('plannedExpenses', inc), { userId: uid, name: 'Salary', amount: 500, currency: 'UZS', icon: 'x', recurrence: 'monthly', kind: 'income', createdAt: 1 });
+      await insertDocument(key('planned_expenses', inc), { userId: uid, name: 'Salary', amount: 500, currency: 'UZS', icon: 'x', recurrence: 'monthly', kind: 'income', createdAt: 1 });
       const incomeTx = randomUUID();
-      expect((await call(uid, 'POST', `/planned-expenses/${inc}/settle`, { day: '2026-11-15', accountId: a, categoryId: 'c2', amount: 50, transactionId: incomeTx })).status).toBe(200);
+      expect((await call(uid, 'POST', `/planned-expenses/${inc}/settle`, { day, accountId: a, categoryId: 'c2', amount: 50, transactionId: incomeTx })).status).toBe(200);
       expect(await balanceOf(a)).toBe(950);
       expect((await rawTx(incomeTx)).type).toBe('income');
       // The plan's default account is NOT a fallback: a settle without accountId moves no balance.
       const noAcc = `${uid}-noacc`;
-      await insertDocument(key('plannedExpenses', noAcc), {
+      await insertDocument(key('planned_expenses', noAcc), {
         userId: uid, name: 'Gym', amount: 10, currency: 'UZS', categoryId: 'cat1', icon: 'x',
         recurrence: 'monthly', accountId: a, createdAt: 1,
       });
       const noAccTx = randomUUID();
-      expect((await call(uid, 'POST', `/planned-expenses/${noAcc}/settle`, { day: '2026-11-16', transactionId: noAccTx })).status).toBe(200);
+      expect((await call(uid, 'POST', `/planned-expenses/${noAcc}/settle`, { day, transactionId: noAccTx })).status).toBe(200);
       expect(await balanceOf(a)).toBe(950);
       expect((await rawTx(noAccTx)).cardId).toBeUndefined();
       // accountId '' clears the default on PATCH and is accepted on create.
       expect((await call(uid, 'PATCH', `/planned-expenses/${noAcc}`, { accountId: '' })).status).toBe(200);
-      expect((await readDocument(key('plannedExpenses', noAcc))).data.accountId).toBe('');
+      expect((await readDocument(key('planned_expenses', noAcc))).data.accountId).toBe('');
       // paid is never accepted from clients on PATCH.
       await call(uid, 'PATCH', `/planned-expenses/${planId}`, { paid: { '2030-01-01': 'x' }, skipped: ['2026-12-01'] });
-      const plan = await readDocument(key('plannedExpenses', planId));
-      expect(plan.data.paid).toEqual({ '2026-11-14': txId });
+      const plan = await readDocument(key('planned_expenses', planId));
+      expect(plan.data.paid).toEqual({ [day]: txId });
       expect(plan.data.skipped).toEqual(['2026-12-01']);
     });
 

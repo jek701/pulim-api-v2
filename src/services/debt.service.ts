@@ -212,6 +212,7 @@ export async function payDebt(
       categoryId: '',
       source: 'debt_payment',
       sourceLabel: `Debt: ${debt.data.person}`,
+      debtId,
       ...(accountId ? { cardId: accountId } : {}),
       date: now,
       userId: uid,

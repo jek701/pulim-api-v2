@@ -39,6 +39,7 @@ async function main(): Promise<void> {
   const { savingsGoalsRouter } = await import('../src/routes/savingsGoals.routes');
   const { subscriptionsRouter } = await import('../src/routes/subscriptions.routes');
   const { plannedExpensesRouter } = await import('../src/routes/plannedExpenses.routes');
+  const { repaymentsRouter } = await import('../src/routes/repayments.routes');
   const { transactionsRouter } = await import('../src/routes/transactions.routes');
   const { debtsRouter } = await import('../src/routes/debts.routes');
   const { depositsRouter } = await import('../src/routes/deposits.routes');
@@ -65,6 +66,7 @@ async function main(): Promise<void> {
   v1.use('/savings-goals', savingsGoalsRouter);
   v1.use('/subscriptions', subscriptionsRouter);
   v1.use('/planned-expenses', plannedExpensesRouter);
+  v1.use('/repayments', repaymentsRouter);
   v1.use('/transactions', transactionsRouter);
   v1.use('/debts', debtsRouter);
   v1.use('/deposits', depositsRouter);

@@ -254,6 +254,7 @@ export interface Transaction {
   toCurrency?: Currency;
   linkedTransactionId?: string;
   debtId?: string;
+  repayment?: import('./repayments').RepaymentReference;
   returnedAmount?: number;
   baseAmount?: number;
   fxRate?: number;
@@ -287,6 +288,7 @@ export interface Card {
   includeInTotalBalance?: boolean;
   limit?: number;
   dueDay?: number;
+  repaymentSchedule?: import('./repayments').RepaymentSchedule;
   color?: string;
   scope?: 'personal' | 'household';
   householdId?: string;
@@ -360,6 +362,7 @@ export interface Debt {
   comment?: string;
   accountId?: string;
   isPaid: boolean;
+  repaymentSchedule?: import('./repayments').RepaymentSchedule;
   userId: string;
   createdAt: number;
 }

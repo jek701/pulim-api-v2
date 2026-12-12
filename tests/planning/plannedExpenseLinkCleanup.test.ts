@@ -27,15 +27,16 @@ vi.mock('../../src/db/documents', () => ({
     // chained filters (linked refunds) keep the last one only; fine for these tests
   }),
   patchValue: { increment: (n: number) => ({ inc: n }) },
-  readDocument: async (key: any) => {
-    state.plainReads(key);
-    return state.select(key);
-  },
   runSqlTransaction: async (work: any) => {
     state.transactions();
     const removed: string[] = [];
     let wrote = false;
     const result = await work({
+      readSnapshot: async (key: any) => {
+        if (wrote) throw new Error('Read after write');
+        state.plainReads(key);
+        return state.select(key);
+      },
       read: async (key: any) => {
         if (wrote) throw new Error('Read after write');
         if (key.field) return key.table === 'transactions' ? { rows: [] } : state.select(key);

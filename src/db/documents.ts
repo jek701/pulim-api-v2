@@ -386,6 +386,12 @@ export class SqlTransaction {
     if (this.writes.length) throw new Error('Read all records before scheduling writes');
     return readUsing(input, this.executor, true);
   }
+  /** Non-locking query on this connection. The first snapshot read sees commits before it. */
+  readSnapshot(query: QuerySpec): Promise<Selection> {
+    if (!this.executor) throw new Error('Batch cannot read');
+    if (this.writes.length) throw new Error('Read all records before scheduling writes');
+    return readUsing(query, this.executor, false);
+  }
   save(key: DocumentKey, data: DocumentData, options?: { merge?: boolean }): void {
     this.writes.push({ kind: 'save', key, data, merge: options?.merge });
   }

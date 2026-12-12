@@ -116,6 +116,7 @@ export function syncCapabilities(pushNotifications = false, capture = { voice: f
     transactionOrigins: ['subscription'],
     /** `POST /profile/bootstrap` accepts `{ categories: { defaults, custom } }` (free custom categories, once). */
     onboardingCategories: true,
+    plannedRepayments: true,
     pushNotifications,
     capture,
     idempotency: {

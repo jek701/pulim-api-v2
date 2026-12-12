@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { CURRENCIES } from './types';
 import { clientIdSchema } from './clientId';
 import { DAY_KEY_PATTERN, MAX_SKIPPED_DAYS } from './plannedPaid';
+import { isRepaymentDayKey } from './repayments';
 import {
   DEFAULT_CATEGORIES,
   ONBOARDING_ICON_MAX,
@@ -420,6 +421,46 @@ export const debtUpdateSchema = z
   })
   .strip();
 export const payDebtSchema = z.object({ amount: positive, accountId: z.string().optional(), ...opTransactionId });
+
+// --- Repayment schedules (ledger settlement) ---
+const repaymentDayKeySchema = z.string().refine(isRepaymentDayKey, 'Invalid calendar day.');
+const repaymentScheduleIdSchema = z.string().uuid();
+const repaymentResourceIdSchema = z.string().min(1).max(128);
+const repaymentAmountSchema = z.number().finite().positive().refine(
+  (amount) => Math.round(amount * 100) / 100 === amount,
+  'Use at most two decimal places.',
+);
+
+export const repaymentTargetParamsSchema = z.object({
+  targetType: z.enum(['debt', 'credit']),
+  targetId: repaymentResourceIdSchema,
+});
+export const repaymentScheduleSchema = z.object({
+  id: repaymentScheduleIdSchema,
+  expectedScheduleId: repaymentScheduleIdSchema.nullable(),
+  startDay: repaymentDayKeySchema,
+  cadence: z.enum(['once', 'weekly', 'biweekly', 'monthly']),
+  amount: repaymentAmountSchema.nullable(),
+  currency: currencySchema,
+}).refine(
+  (schedule) => schedule.cadence === 'once' || schedule.amount !== null,
+  { path: ['amount'], message: 'Repeating repayments need a fixed amount.' },
+);
+export const repaymentScheduleDeleteSchema = z.object({ scheduleId: repaymentScheduleIdSchema });
+const repaymentOccurrenceSchema = repaymentScheduleDeleteSchema.extend({ day: repaymentDayKeySchema });
+export const repaymentSettleSchema = repaymentOccurrenceSchema.extend({
+  accountId: repaymentResourceIdSchema,
+  amount: repaymentAmountSchema,
+  sourceAmount: repaymentAmountSchema.optional(),
+  ...opTransactionId,
+});
+export const repaymentLinkSchema = repaymentOccurrenceSchema.extend({
+  transactionId: repaymentResourceIdSchema,
+});
+export type RepaymentTargetInput = z.infer<typeof repaymentTargetParamsSchema>;
+export type RepaymentScheduleInput = z.infer<typeof repaymentScheduleSchema>;
+export type RepaymentSettleInput = z.infer<typeof repaymentSettleSchema>;
+export type RepaymentLinkInput = z.infer<typeof repaymentLinkSchema>;
 
 // --- Deposits (atomic) ---
 export const depositCreateSchema = z.object({
