@@ -3,7 +3,6 @@ import {
   filterQuery,
   patchValue,
   queryTable,
-  readDocument,
   runSqlTransaction,
   type DocumentKey,
   type SqlTransaction,
@@ -54,12 +53,14 @@ export async function linkPlannedExpense(
     // Re-checked on the locked target plan.
     const paid = asMap(plan.data.paid);
     if (paid[input.day] === input.transactionId) return snapshot(planId, plan.data);
+    if (transaction.data.repayment)
+      throw AppError.conflict('TRANSACTION_LINKED', 'Transaction is already linked to a repayment.');
     if (paid[input.day])
       throw AppError.conflict('ALREADY_SETTLED', 'This occurrence is already marked as paid.');
-    // Non-locking scan (separate read, no row locks on the user's other plans). The locked
+    // Non-locking scan (no row locks on the user's other plans). The locked
     // transaction row serializes concurrent links of this operation, so a competing link has
     // committed before this read.
-    const plans = await readDocument(filterQuery(plannedCol(), 'userId', '==', uid));
+    const plans = await tx.readSnapshot(filterQuery(plannedCol(), 'userId', '==', uid));
     const linkedElsewhere =
       Object.values(paid).includes(input.transactionId) ||
       plans.rows.some(
@@ -114,7 +115,7 @@ export async function readLinkCleanup(
 ): Promise<Array<{ ref: DocumentKey; patch: Row }>> {
   const dangling = (data: Row) =>
     asDays(data.linkedDays).filter((day) => asMap(data.paid)[day] === transactionId);
-  const candidates = await readDocument(filterQuery(plannedCol(), 'userId', '==', uid));
+  const candidates = await tx.readSnapshot(filterQuery(plannedCol(), 'userId', '==', uid));
   const patches: Array<{ ref: DocumentKey; patch: Row }> = [];
   for (const candidate of candidates.rows) {
     if (!dangling(candidate.data).length) continue;

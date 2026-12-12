@@ -15,6 +15,7 @@ import { budgetsRouter } from './budgets.routes';
 import { savingsGoalsRouter } from './savingsGoals.routes';
 import { subscriptionsRouter } from './subscriptions.routes';
 import { plannedExpensesRouter } from './plannedExpenses.routes';
+import { repaymentsRouter } from './repayments.routes';
 import { transactionsRouter } from './transactions.routes';
 import { debtsRouter } from './debts.routes';
 import { depositsRouter } from './deposits.routes';
@@ -61,6 +62,7 @@ export function mountRoutes(app: Express): void {
   v1.use('/savings-goals', savingsGoalsRouter);
   v1.use('/subscriptions', subscriptionsRouter);
   v1.use('/planned-expenses', plannedExpensesRouter);
+  v1.use('/repayments', repaymentsRouter);
   v1.use('/transactions', transactionsRouter);
   v1.use('/debts', debtsRouter);
   v1.use('/deposits', depositsRouter);

@@ -26,12 +26,12 @@ vi.mock('../../src/db/documents', () => ({
     value,
   }),
   patchValue: { increment: (n: number) => ({ inc: n }) },
-  readDocument: async (key: any) => {
-    state.plainReads(key);
-    return state.select(key);
-  },
   runSqlTransaction: async (work: any) =>
     work({
+      readSnapshot: async (key: any) => {
+        state.plainReads(key);
+        return state.select(key);
+      },
       read: async (key: any) => {
         if (key.field) {
           state.lockedScans();

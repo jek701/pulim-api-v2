@@ -23,6 +23,7 @@ import {
   type OwnedDoc,
 } from '../repositories/sql.helpers';
 import { readLinkCleanup } from './plannedExpense.service';
+import { readRepaymentDeleteChange } from './repayment.service';
 import { scheduleBudgetCheck } from '../notifications/queue.repository';
 import { logger } from '../utils/logger';
 type Row = Record<string, any>;
@@ -291,6 +292,16 @@ export async function updateTransfer(
     }
     const from = cards.get(input.fromCardId)!;
     const to = cards.get(input.toCardId)!;
+    if (old.repayment) {
+      if (input.fromCardId !== old.cardId || input.toCardId !== old.toCardId
+        || input.amount !== old.amount || (input.toAmount ?? input.amount) !== (old.toAmount ?? old.amount)
+        || from.data.currency !== old.currency || to.data.currency !== (old.toCurrency ?? old.currency)) {
+        throw AppError.conflict('REPAYMENT_LINKED_EDIT', 'A linked repayment can only change date and comment.');
+      }
+      const doc: Row = { ...old, date: input.date, comment: input.comment || undefined };
+      tx.save(original.ref, doc);
+      return { id, ...doc };
+    }
     const differentCurrencies = from.data.currency !== to.data.currency;
     const toAmount = differentCurrencies ? input.toAmount : input.amount;
     if (!toAmount || toAmount <= 0) {
@@ -479,6 +490,7 @@ export async function deleteTransaction(uid: string, id: string): Promise<void> 
     const original = originalRef ? await tryReadOwned(tx, originalRef, uid) : null;
     // Plans whose `link` points at this transaction (locks only the plans that need a change).
     const linkCleanup = await readLinkCleanup(tx, uid, id);
+    const repaymentChange = await readRepaymentDeleteChange(tx, uid, id, data);
     // ---- then writes ----
     // Net the balance changes per card so one card gets a single increment.
     const balanceChanges = new Map<string, number>();
@@ -517,6 +529,7 @@ export async function deleteTransaction(uid: string, id: string): Promise<void> 
       if (card) tx.patch(card.ref, { balance: patchValue.increment(delta) });
     }
     for (const { ref: planRef, patch } of linkCleanup) tx.patch(planRef, patch);
+    if (repaymentChange) tx.patch(repaymentChange.ref, repaymentChange.patch);
     tx.remove(ref);
   });
   queueBudgetCheck(uid);
